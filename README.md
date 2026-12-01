@@ -107,11 +107,12 @@ invocation, so no shell setup is required — commands work in a fresh process f
 humans and agents alike. Note the solution lives at `src/Content.sln`, not at
 the repository root.
 
-`BigRedProf.Content.Core` is published to GitHub Packages by CI on a push to
-`main`. `task pack` builds the package locally and deliberately cannot push, so
-nothing local can release a package by accident. The workflow calls
-`task verify` for its build-and-test half, so CI and local agree on what "it
-builds" means.
+`BigRedProf.Content.Core` is published to nuget.org by CI when a `v*` tag is
+pushed, not on every merge to `main`. `task release -- <version>` is what
+pushes that tag. `task pack` builds the package locally and deliberately
+cannot push, so nothing local can release a package by accident. The workflow
+calls `task verify` for its build-and-test half, so CI and local agree on what
+"it builds" means.
 
 There is no container image here — this repository ships a library, so there is
 no `image` or `publish` task. See [script/README.md](script/README.md) for the
