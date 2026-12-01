@@ -20,10 +20,11 @@ those because they deploy services.
 
 ## Publishing
 
-`BigRedProf.Content.Core` is pushed to GitHub Packages by
-`.github/workflows/dotnet.yml` on a push to `main`. `task pack` builds the
-package locally into `artifacts/packages` and deliberately cannot push, so
-nothing local can release a package by accident.
+`BigRedProf.Content.Core` is pushed to nuget.org by
+`.github/workflows/dotnet.yml` when a `v*` tag is pushed, not on every push to
+`main`. `task release -- <version>` is what pushes that tag. `task pack`
+builds the package locally into `artifacts/packages` and deliberately cannot
+push, so nothing local can release a package by accident.
 
 ## Conventions
 

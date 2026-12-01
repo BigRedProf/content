@@ -45,9 +45,9 @@ Content specifics:
   `REPO_CONVENTIONS.md`.
 - There is **no container image** here — this repository ships a library, not a
   service, so there is no `image` or `publish` task.
-- `BigRedProf.Content.Core` is published to GitHub Packages by CI on a push to
-  `main`. `task pack` only builds the package locally and deliberately cannot
-  push.
+- `BigRedProf.Content.Core` is published to nuget.org by CI when a `v*` tag is
+  pushed. `task release -- <version>` pushes that tag; `task pack` only
+  builds the package locally and deliberately cannot push.
 - There is no `.config/dotnet-tools.json`, so `restore` does not run
   `dotnet tool restore`. Add both together if a local tool is ever introduced.
 
