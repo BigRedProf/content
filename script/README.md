@@ -27,6 +27,12 @@ that copy, so re-run install after changing it. Each repository gets its own
 worker clone under `work\`, and a worker is refused if its clone's `origin` is
 not the repository it was started for.
 
+A repository can set `cjHandoff = $true` in its `$Repos` entry so a completed
+worker also posts a PR comment handing the pull request to CJ, instead of
+leaving CJ to be paged in by a human. Proven only for Data so far
+(BigRedProf/content#22, BigRedProf/data#98/#99); do not set it for another
+repository before proving CJ's receiver there too.
+
 That is the whole list, and deliberately so. This repository ships a **library**,
 not a service: there is no Dockerfile, no container image, and therefore no
 `image` or `publish` script. Sibling repositories (`stories`, `digihouse`) have
