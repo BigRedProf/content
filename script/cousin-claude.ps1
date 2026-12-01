@@ -328,6 +328,8 @@ function Resolve-StaleClaim
 		}
 	}
 
+	$killed = $false
+
 	if ($process)
 	{
 		if ((Get-Date).ToUniversalTime().Ticks -lt [long]$claim['expiresTicks'])
@@ -339,12 +341,19 @@ function Resolve-StaleClaim
 		Write-Log "claim $($claim['runId']) expired with pid $($claim['pid']) alive; killing it"
 		$process.Kill($true)
 		$process.WaitForExit(30000) | Out-Null
+		$killed = $true
 	}
 
-	Write-Log "recovering abandoned claim $($claim['runId']) on #$($claim['issue'])"
-	Register-FailedAttempt $State ([int]$claim['issue']) $claim['runId'] 'abandoned' 'The dispatcher tick that started it stopped (crash, reboot, or scheduler timeout) before recording a result; its worker is confirmed stopped.'
-	$State['claim'] = $null
-	Save-State $State
+	# The worker is confirmed stopped. It may have finished and handed off after
+	# its tick died, so judge it by what it left behind, not by the dead tick.
+	$runId = [string]$claim['runId']
+	$result = Read-WorkerResult $runId
+	$runOutcome = if ($killed) { 'timeout' } elseif ($null -eq $result) { 'abandoned' } elseif ($result['is_error']) { 'error' } else { 'finished' }
+	Write-Log "recovering claim $runId on #$($claim['issue']): worker stopped, run outcome $runOutcome"
+
+	$started = if ($claim['startedUtc'] -is [datetime]) { $claim['startedUtc'].ToString('o') } else { [string]$claim['startedUtc'] }
+	Complete-Run $State ([int]$claim['issue']) $runId @{ outcome = $runOutcome; exitCode = $null; result = $result } `
+		$started (Get-Date).ToString('o') -Recovered $true
 	return $true
 }
 
@@ -483,16 +492,7 @@ function Invoke-Worker
 		return @{ outcome = 'timeout'; exitCode = $null; result = $null }
 	}
 
-	$result = $null
-
-	try
-	{
-		$result = Get-Content -LiteralPath $outPath -Raw | ConvertFrom-Json -AsHashtable
-	}
-	catch
-	{
-		$result = $null
-	}
+	$result = Read-WorkerResult $RunId
 
 	if ($null -eq $result -or $result['is_error'])
 	{
@@ -500,6 +500,111 @@ function Invoke-Worker
 	}
 
 	return @{ outcome = 'finished'; exitCode = $process.ExitCode; result = $result }
+}
+
+function Read-WorkerResult
+{
+	param(
+		[Parameter(Mandatory = $true)]
+		[string] $RunId
+	)
+
+	# claude -p writes its JSON result to stdout only when the session ends, so
+	# a missing or unparseable file means the worker never finished.
+	try
+	{
+		return (Get-Content -LiteralPath (Join-Path $LogDir "run-$RunId.json") -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable)
+	}
+	catch
+	{
+		return $null
+	}
+}
+
+<#
+Decide what a finished, failed, or recovered run amounts to, record it, and
+release the claim. The issue's labels decide first, because handing them back
+is the worker's contract: a worker that handed off counts as handed off even if
+the tick that started it died before seeing it finish.
+#>
+function Complete-Run
+{
+	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $State,
+
+		[Parameter(Mandatory = $true)]
+		[int] $Number,
+
+		[Parameter(Mandatory = $true)]
+		[string] $RunId,
+
+		[Parameter(Mandatory = $true)]
+		[hashtable] $Run,
+
+		[Parameter(Mandatory = $true)]
+		[string] $Start,
+
+		[Parameter(Mandatory = $true)]
+		[string] $End,
+
+		[bool] $Recovered = $false
+	)
+
+	$labels = Get-IssueLabels $Number
+	$outcome = $Run['outcome']
+
+	if ($labels -contains $ParkLabel)
+	{
+		$outcome = 'parked'
+	}
+	elseif (-not ($labels -contains $ReadyLabel))
+	{
+		$outcome = 'handed-off'
+	}
+	elseif ($outcome -eq 'finished')
+	{
+		$outcome = 'incomplete'
+	}
+
+	$result = $Run['result']
+	$usage = if ($result) { $result['usage'] } else { $null }
+	$runRecord = [ordered]@{
+		runId = $RunId
+		issue = $Number
+		start = $Start
+		end = $End
+		outcome = $outcome
+		recovered = $Recovered
+		exitCode = $Run['exitCode']
+		numTurns = if ($result) { $result['num_turns'] } else { $null }
+		costUsd = if ($result) { $result['total_cost_usd'] } else { $null }
+		inputTokens = if ($usage) { $usage['input_tokens'] } else { $null }
+		outputTokens = if ($usage) { $usage['output_tokens'] } else { $null }
+		cacheReadTokens = if ($usage) { $usage['cache_read_input_tokens'] } else { $null }
+		cacheCreationTokens = if ($usage) { $usage['cache_creation_input_tokens'] } else { $null }
+	}
+	Add-Content -LiteralPath (Join-Path $LogDir 'runs.jsonl') -Value ($runRecord | ConvertTo-Json -Compress) -Encoding utf8
+
+	if ($outcome -in @('handed-off', 'parked'))
+	{
+		(Get-IssueRecord $State $Number)['attempts'] = 0
+		Write-Log "issue #$Number run $RunId $outcome$(if ($Recovered) { ' (recovered)' })"
+	}
+	else
+	{
+		$detail = switch ($outcome)
+		{
+			'timeout' { "The session passed the $SessionTimeoutMinutes-minute limit and was stopped." }
+			'error' { "Claude reported an error: $(if ($result) { $result['result'] } else { 'no parseable output' })" }
+			'abandoned' { 'The dispatcher tick that started it stopped (crash, reboot, or scheduler timeout), and the worker stopped without finishing or handing the labels back.' }
+			default { "The session ended without handing the labels back (``$ReadyLabel`` is still set)." }
+		}
+		Register-FailedAttempt $State $Number $RunId $outcome $detail
+	}
+
+	$State['claim'] = $null
+	Save-State $State
 }
 
 function Invoke-Tick
@@ -599,61 +704,7 @@ Picked up by the MIKE dispatcher, run ``$runId``. Starting a fresh headless Cous
 		$run = Invoke-Worker $state $config $number $runId
 		$ended = Get-Date
 
-		$labels = Get-IssueLabels $number
-		$outcome = $run['outcome']
-
-		if ($outcome -eq 'finished')
-		{
-			if ($labels -contains $ParkLabel)
-			{
-				$outcome = 'parked'
-			}
-			elseif ($labels -contains $ReadyLabel)
-			{
-				$outcome = 'incomplete'
-			}
-			else
-			{
-				$outcome = 'handed-off'
-			}
-		}
-
-		$result = $run['result']
-		$usage = if ($result) { $result['usage'] } else { $null }
-		$runRecord = [ordered]@{
-			runId = $runId
-			issue = $number
-			start = $started.ToString('o')
-			end = $ended.ToString('o')
-			outcome = $outcome
-			exitCode = $run['exitCode']
-			numTurns = if ($result) { $result['num_turns'] } else { $null }
-			costUsd = if ($result) { $result['total_cost_usd'] } else { $null }
-			inputTokens = if ($usage) { $usage['input_tokens'] } else { $null }
-			outputTokens = if ($usage) { $usage['output_tokens'] } else { $null }
-			cacheReadTokens = if ($usage) { $usage['cache_read_input_tokens'] } else { $null }
-			cacheCreationTokens = if ($usage) { $usage['cache_creation_input_tokens'] } else { $null }
-		}
-		Add-Content -LiteralPath (Join-Path $LogDir 'runs.jsonl') -Value ($runRecord | ConvertTo-Json -Compress) -Encoding utf8
-
-		if ($outcome -in @('handed-off', 'parked'))
-		{
-			$record['attempts'] = 0
-			Write-Log "issue #$number run $runId $outcome"
-		}
-		else
-		{
-			$detail = switch ($outcome)
-			{
-				'timeout' { "The session passed the $SessionTimeoutMinutes-minute limit and was stopped." }
-				'error' { "Claude reported an error: $(if ($result) { $result['result'] } else { 'no parseable output' })" }
-				default { "The session ended without handing the labels back (``$ReadyLabel`` is still set)." }
-			}
-			Register-FailedAttempt $state $number $runId $outcome $detail
-		}
-
-		$state['claim'] = $null
-		Save-State $state
+		Complete-Run $state $number $runId $run $started.ToString('o') $ended.ToString('o')
 	}
 	catch
 	{

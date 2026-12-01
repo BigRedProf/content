@@ -11,8 +11,8 @@ framework.
 | Script       | Invoked by    | Purpose                                                                    |
 | ------------ | ------------- | -------------------------------------------------------------------------- |
 | `common.ps1` | (dot-sourced) | Shared helpers: `Write-Step`, `Invoke-Checked`, `Test-CommandExists`, `Get-RepoRoot`, `Test-DotEnvEncoding` |
-| `doctor.ps1` | `task doctor` | Toolchain diagnostics; checks Task, .NET, `.env` encoding                   |
 | `cousin-claude.ps1` | `task dispatch:*` | Pilot scheduled dispatcher that starts headless Claude Code for issues labeled `ready` + `owner:cousin-claude` (#11). Self-contained; see its header |
+| `doctor.ps1` | `task doctor` | Toolchain diagnostics; checks Task, .NET, `.env` encoding                   |
 
 That is the whole list, and deliberately so. This repository ships a **library**,
 not a service: there is no Dockerfile, no container image, and therefore no
