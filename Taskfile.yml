@@ -138,6 +138,10 @@ tasks:
     desc: 'Remove the dispatcher scheduled task (state and logs are kept)'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Uninstall']
 
+  dispatch:test:
+    desc: 'Pure-function regression check for the dispatcher repository selection (zero/one/multiple enabled repos); no GitHub or scheduled-task access'
+    cmds: ['{{.PWSH}} script/test-cousin-claude.ps1']
+
   pack:
     desc: Build the BigRedProf.Content.Core NuGet package locally (into artifacts/packages)
     # Depends on restore, NOT build. The package is always Release, so depending

@@ -12,6 +12,7 @@ framework.
 | ------------ | ------------- | -------------------------------------------------------------------------- |
 | `common.ps1` | (dot-sourced) | Shared helpers: `Write-Step`, `Invoke-Checked`, `Test-CommandExists`, `Get-RepoRoot`, `Test-DotEnvEncoding` |
 | `cousin-claude.ps1` | `task dispatch:*` | Pilot scheduled dispatcher that starts headless Claude Code for issues labeled `ready` + `owner:cousin-claude`, in this repository and the other repositories it knows about (#11, BigRedProf/data#94, BigRedProf/plai#16/#24). Self-contained; see its header |
+| `test-cousin-claude.ps1` | `task dispatch:test` | Pure-function regression check for `Get-RepoSearchOrder`/`Get-EnabledRepos` (zero/one/multiple enabled repositories). Dot-sources `cousin-claude.ps1` for its functions only — no GitHub call, no scheduled task, no state.json write (#26) |
 | `doctor.ps1` | `task doctor` | Toolchain diagnostics; checks Task, .NET, `.env` encoding                   |
 | `pack-local.ps1` | `task pack:local` | Packs the real NuGet packages into a shared local feed, so sibling repositories can restore a change without publishing a prerelease |
 | `use-packages.ps1` | `task use:local` | Points this repository's BigRedProf.* references at a version in the local feed, or `released` to restore them |

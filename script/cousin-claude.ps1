@@ -250,7 +250,13 @@ function Get-RepoSearchOrder
 		[hashtable] $State
 	)
 
-	$repos = @(Get-EnabledRepos)
+	# Not @(Get-EnabledRepos): that function already returns its array via the
+	# unary-comma idiom (`return , @(...)`) so the pipeline emits it as a single
+	# object. Wrapping that single object in another @() nests it one level
+	# deeper, leaving $repos a 1-element array whose only element is the real
+	# list, so $repos[0]['name'] works but $repos | ForEach-Object { $_['name'] }
+	# does not.
+	$repos = Get-EnabledRepos
 
 	if ($repos.Count -eq 0)
 	{
@@ -1133,6 +1139,13 @@ function Show-Status
 		Write-Host ''
 		Get-Content -LiteralPath $log -Tail 15
 	}
+}
+
+# Dot-sourced (e.g. by script/test-cousin-claude.ps1) to reach the functions
+# above without running a real action against GitHub or the scheduled task.
+if ($MyInvocation.InvocationName -eq '.')
+{
+	return
 }
 
 switch ($Action)
