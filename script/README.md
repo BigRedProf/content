@@ -11,11 +11,21 @@ framework.
 | Script       | Invoked by    | Purpose                                                                    |
 | ------------ | ------------- | -------------------------------------------------------------------------- |
 | `common.ps1` | (dot-sourced) | Shared helpers: `Write-Step`, `Invoke-Checked`, `Test-CommandExists`, `Get-RepoRoot`, `Test-DotEnvEncoding` |
-| `cousin-claude.ps1` | `task dispatch:*` | Pilot scheduled dispatcher that starts headless Claude Code for issues labeled `ready` + `owner:cousin-claude` (#11). Self-contained; see its header |
+| `cousin-claude.ps1` | `task dispatch:*` | Pilot scheduled dispatcher that starts headless Claude Code for issues labeled `ready` + `owner:cousin-claude`, in this repository and the other repositories it enables (#11, BigRedProf/data#94). Self-contained; see its header |
 | `doctor.ps1` | `task doctor` | Toolchain diagnostics; checks Task, .NET, `.env` encoding                   |
 | `pack-local.ps1` | `task pack:local` | Packs the real NuGet packages into a shared local feed, so sibling repositories can restore a change without publishing a prerelease |
 | `use-packages.ps1` | `task use:local` | Points this repository's BigRedProf.* references at a version in the local feed, or `released` to restore them |
 | `release.ps1` | `task release` | Tags (and pushes the tag for) a version, which is the step that triggers CI to publish to nuget.org |
+
+The dispatcher is the one script here that is not only about this repository.
+One MIKE worker serves every repository listed in its `$Repos` table — today
+`content` and `data` — through a single scheduled task, a single lock and a
+single claim, so enabling another repository cannot produce two racing workers.
+This file is the source of truth for all of them; `task dispatch:install`
+copies it to `%USERPROFILE%\.bigredprof\dispatcher` and the scheduled task runs
+that copy, so re-run install after changing it. Each repository gets its own
+worker clone under `work\`, and a worker is refused if its clone's `origin` is
+not the repository it was started for.
 
 That is the whole list, and deliberately so. This repository ships a **library**,
 not a service: there is no Dockerfile, no container image, and therefore no

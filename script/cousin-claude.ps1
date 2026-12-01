@@ -1,25 +1,34 @@
 <#
 ===============================================================================
-COUSIN CLAUDE DISPATCHER (pilot, BigRedProf/content#11)
+COUSIN CLAUDE DISPATCHER (pilot, BigRedProf/content#11, BigRedProf/data#94)
 ===============================================================================
 
 A deliberately dumb scheduled poller. Every tick it asks GitHub for open issues
-in BigRedProf/content labeled BOTH `ready` and `owner:cousin-claude` (and not
-`needs-russell`). Nothing matches -> it logs "idle" and exits: no model starts,
-so an idle tick spends zero Claude tokens. Something matches -> it claims ONE
-issue, posts an acknowledgement, and starts one fresh, bounded, headless
-`claude -p` session in a dedicated clone. The worker does the work, opens a PR,
+labeled BOTH `ready` and `owner:cousin-claude` (and not `needs-russell`) in each
+ENABLED REPOSITORY (see $Repos below). Nothing matches anywhere -> it logs
+"idle" and exits: no model starts, so an idle tick spends zero Claude tokens.
+Something matches -> it claims ONE issue in ONE repository, posts an
+acknowledgement, and starts one fresh, bounded, headless `claude -p` session in
+that repository's own dedicated clone. The worker does the work, opens a PR,
 posts a checkpoint and hands the labels back. The next ready issue is picked up
 by the next tick.
+
+ONE WORKER, SEVERAL REPOSITORIES. There is a single scheduled task, a single
+lock and a single claim on this machine, so adding a repository cannot produce
+two racing MIKE workers. Repositories are polled round-robin: a tick starts
+looking at the repository AFTER the one served last, so a steady queue in one
+repository cannot starve another. Each repository gets its own clone under
+work\, and a worker is refused if its clone's `origin` is not that repository.
 
 Actions:
 
 	Tick       one poll (what Task Scheduler runs every 5 minutes)
-	Install    copy this script out of the repository and register the task
+	Install    copy this script out of the repository, ensure the pilot labels
+	           exist in every enabled repository, and register the task
 	Enable     resume polling
 	Disable    stop polling (the stop command; a running worker finishes)
 	Uninstall  remove the scheduled task (state and logs are kept)
-	Status     scheduled task, current claim, recent log lines
+	Status     scheduled task, enabled repositories, current claim, recent log
 
 Everything lives under %USERPROFILE%\.bigredprof\dispatcher (not AppData; see
 $DispatcherRoot below):
@@ -31,14 +40,15 @@ $DispatcherRoot below):
 	logs\dispatcher.log one line per decision
 	logs\runs.jsonl     one record per worker run (exit, tokens, cost)
 	logs\run-*.json     the worker's own output
-	work\content        the worker's clone (never your checkout)
+	work\<repo>         one worker clone per repository (never your checkout)
 
-Concurrency: one MIKE worker. Task Scheduler ignores a new instance while one
-runs, and the tick holds an exclusive lock for its whole life, so overlapping
-ticks exit as "busy". A claim is written to state.json BEFORE anything is posted
-or started. If a tick finds a claim it did not finish, the earlier tick is dead
-(it would still hold the lock); the claim is recovered only after confirming the
-recorded claude process has stopped, killing it first if it outlived its expiry.
+Concurrency: one MIKE worker across all enabled repositories. Task Scheduler
+ignores a new instance while one runs, and the tick holds an exclusive lock for
+its whole life, so overlapping ticks exit as "busy". A claim is written to
+state.json BEFORE anything is posted or started. If a tick finds a claim it did
+not finish, the earlier tick is dead (it would still hold the lock); the claim
+is recovered only after confirming the recorded claude process has stopped,
+killing it first if it outlived its expiry.
 
 This script is self-contained on purpose: the installed copy runs outside the
 repository, so it cannot dot-source script/common.ps1.
@@ -52,7 +62,31 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$Repo = 'BigRedProf/content'
+<#
+The enabled repositories. Adding one is a configuration change here, not a
+second installation: there is still one scheduled task, one lock and one claim.
+
+	name           owner/repo on GitHub
+	clone          leaf directory under work\ for this repository's clone
+	defaultBranch  branch a worker starts from and opens pull requests against
+	notes          repository-specific cautions handed to the worker, on top of
+	               that repository's own AGENTS.md
+#>
+$Repos = @(
+	@{
+		name = 'BigRedProf/content'
+		clone = 'content'
+		defaultBranch = 'main'
+		notes = 'Do not change story schemas.'
+	}
+	@{
+		name = 'BigRedProf/data'
+		clone = 'data'
+		defaultBranch = 'main'
+		notes = 'This repository is the base of the BigRedProf stack: content, stories and digihouse all consume its published packages, so a change to a public contract ripples outward. Do not change a published wire format, a serialized representation, or a public signature unless the issue explicitly asks for it. The build target is src/Data.sln, not the repository root.'
+	}
+)
+
 $ReadyLabel = 'ready'
 $OwnerLabel = 'owner:cousin-claude'
 $ParkLabel = 'needs-russell'
@@ -61,7 +95,9 @@ $TaskName = 'Cousin Claude dispatcher'
 $IntervalMinutes = 5
 $SessionTimeoutMinutes = 40
 $ClaimTtlMinutes = 50
-$DailySessionCap = 8
+# A cost guard, not a concurrency guard: concurrency is the single lock. The cap
+# is shared across every enabled repository, because there is only one worker.
+$DailySessionCap = 12
 $MaxAttempts = 2
 
 # Not under AppData: processes started from the MSIX-packaged Claude desktop
@@ -72,7 +108,7 @@ $LogDir = Join-Path $DispatcherRoot 'logs'
 $StatePath = Join-Path $DispatcherRoot 'state.json'
 $ConfigPath = Join-Path $DispatcherRoot 'config.json'
 $LockPath = Join-Path $DispatcherRoot 'tick.lock'
-$WorkDir = Join-Path $DispatcherRoot 'work\content'
+$WorkRoot = Join-Path $DispatcherRoot 'work'
 $InstalledScript = Join-Path $DispatcherRoot 'cousin-claude.ps1'
 
 # -----------------------------------------------------------------------------
@@ -142,9 +178,49 @@ function Invoke-Native
 	return $output
 }
 
+# -----------------------------------------------------------------------------
+# Repositories
+# -----------------------------------------------------------------------------
+
+function Get-WorkDir
+{
+	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $RepoConfig
+	)
+
+	return Join-Path $WorkRoot $RepoConfig['clone']
+}
+
+<#
+The order this tick looks at repositories: the one AFTER whichever was served
+last comes first. Without this, walking the list in a fixed order would let a
+steady queue in the first repository starve every other one.
+#>
+function Get-RepoSearchOrder
+{
+	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $State
+	)
+
+	$names = @($Repos | ForEach-Object { $_['name'] })
+	$index = $names.IndexOf([string]$State['lastRepo'])
+
+	if ($index -lt 0)
+	{
+		return , @($Repos)
+	}
+
+	return , @(0 .. ($Repos.Count - 1) | ForEach-Object { $Repos[($index + 1 + $_) % $Repos.Count] })
+}
+
 function Add-IssueComment
 {
 	param(
+		[Parameter(Mandatory = $true)]
+		[string] $Repo,
+
 		[Parameter(Mandatory = $true)]
 		[int] $Number,
 
@@ -162,6 +238,9 @@ function Add-IssueComment
 function Get-IssueLabels
 {
 	param(
+		[Parameter(Mandatory = $true)]
+		[string] $Repo,
+
 		[Parameter(Mandatory = $true)]
 		[int] $Number
 	)
@@ -182,10 +261,17 @@ function Get-LocalDay
 
 function Get-EligibleIssues
 {
+	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $RepoConfig
+	)
+
+	$repo = $RepoConfig['name']
+
 	# No "updated since" filter: an eligible issue stays discoverable until a
 	# worker hands its labels back or it is parked.
 	$json = Invoke-Native 'gh' @(
-		'issue', 'list', '-R', $Repo, '--state', 'open',
+		'issue', 'list', '-R', $repo, '--state', 'open',
 		'--label', $ReadyLabel, '--label', $OwnerLabel,
 		'--json', 'number,title,labels', '--limit', '50'
 	)
@@ -201,6 +287,19 @@ function Get-EligibleIssues
 	return , $eligible
 }
 
+function Get-IssueKey
+{
+	param(
+		[Parameter(Mandatory = $true)]
+		[string] $Repo,
+
+		[Parameter(Mandatory = $true)]
+		[int] $Number
+	)
+
+	return "$Repo#$Number"
+}
+
 function Get-IssueRecord
 {
 	param(
@@ -208,10 +307,13 @@ function Get-IssueRecord
 		[hashtable] $State,
 
 		[Parameter(Mandatory = $true)]
+		[string] $Repo,
+
+		[Parameter(Mandatory = $true)]
 		[int] $Number
 	)
 
-	$key = "$Number"
+	$key = Get-IssueKey $Repo $Number
 
 	if (-not $State['issues'].ContainsKey($key))
 	{
@@ -219,6 +321,39 @@ function Get-IssueRecord
 	}
 
 	return $State['issues'][$key]
+}
+
+<#
+Bring a state file written by the single-repository dispatcher up to date. It
+keyed issues by bare number, which is ambiguous once there is more than one
+repository, and it recorded no repository on its claim. Both meant content.
+#>
+function Update-StateSchema
+{
+	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $State
+	)
+
+	$legacyRepo = 'BigRedProf/content'
+	$legacyKeys = @($State['issues'].Keys | Where-Object { $_ -notmatch '#' })
+
+	foreach ($key in $legacyKeys)
+	{
+		$State['issues']["$legacyRepo#$key"] = $State['issues'][$key]
+		$State['issues'].Remove($key)
+	}
+
+	if ($null -ne $State['claim'] -and -not $State['claim']['repo'])
+	{
+		$State['claim']['repo'] = $legacyRepo
+	}
+
+	if ($legacyKeys.Count -gt 0)
+	{
+		Write-Log "migrated $($legacyKeys.Count) issue record(s) to repository-qualified keys"
+		Save-State $State
+	}
 }
 
 function Test-ClaudeLoggedIn
@@ -253,6 +388,9 @@ function Register-FailedAttempt
 		[hashtable] $State,
 
 		[Parameter(Mandatory = $true)]
+		[string] $Repo,
+
+		[Parameter(Mandatory = $true)]
 		[int] $Number,
 
 		[Parameter(Mandatory = $true)]
@@ -265,7 +403,7 @@ function Register-FailedAttempt
 		[string] $Detail
 	)
 
-	$record = Get-IssueRecord $State $Number
+	$record = Get-IssueRecord $State $Repo $Number
 	$record['attempts'] = [int]$record['attempts'] + 1
 	$parked = $record['attempts'] -ge $MaxAttempts
 
@@ -289,14 +427,14 @@ Next owner: $nextOwner
 
 —MIKE dispatcher
 "@
-	Add-IssueComment $Number $body
+	Add-IssueComment $Repo $Number $body
 
 	if ($parked)
 	{
 		Invoke-Native 'gh' @('issue', 'edit', "$Number", '-R', $Repo, '--add-label', $ParkLabel) | Out-Null
 	}
 
-	Write-Log "issue #$Number run $RunId $Outcome; attempts=$($record['attempts']) parked=$parked"
+	Write-Log "$Repo#$Number run $RunId $Outcome; attempts=$($record['attempts']) parked=$parked"
 }
 
 function Resolve-StaleClaim
@@ -312,6 +450,8 @@ function Resolve-StaleClaim
 	{
 		return $true
 	}
+
+	$repo = [string]$claim['repo']
 
 	# This tick holds the lock, so the tick that wrote the claim is gone. Its
 	# claude process may not be.
@@ -334,7 +474,7 @@ function Resolve-StaleClaim
 	{
 		if ((Get-Date).ToUniversalTime().Ticks -lt [long]$claim['expiresTicks'])
 		{
-			Write-Log "claim $($claim['runId']) on #$($claim['issue']): worker pid $($claim['pid']) still running; waiting"
+			Write-Log "claim $($claim['runId']) on $repo#$($claim['issue']): worker pid $($claim['pid']) still running; waiting"
 			return $false
 		}
 
@@ -349,30 +489,53 @@ function Resolve-StaleClaim
 	$runId = [string]$claim['runId']
 	$result = Read-WorkerResult $runId
 	$runOutcome = if ($killed) { 'timeout' } elseif ($null -eq $result) { 'abandoned' } elseif ($result['is_error']) { 'error' } else { 'finished' }
-	Write-Log "recovering claim $runId on #$($claim['issue']): worker stopped, run outcome $runOutcome"
+	Write-Log "recovering claim $runId on $repo#$($claim['issue']): worker stopped, run outcome $runOutcome"
 
 	$started = if ($claim['startedUtc'] -is [datetime]) { $claim['startedUtc'].ToString('o') } else { [string]$claim['startedUtc'] }
-	Complete-Run $State ([int]$claim['issue']) $runId @{ outcome = $runOutcome; exitCode = $null; result = $result } `
+	Complete-Run $State $repo ([int]$claim['issue']) $runId @{ outcome = $runOutcome; exitCode = $null; result = $result } `
 		$started (Get-Date).ToString('o') -Recovered $true
 	return $true
 }
 
 function Initialize-WorkClone
 {
-	if (-not (Test-Path -LiteralPath (Join-Path $WorkDir '.git')))
+	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $RepoConfig
+	)
+
+	$repo = $RepoConfig['name']
+	$branch = $RepoConfig['defaultBranch']
+	$workDir = Get-WorkDir $RepoConfig
+
+	if (-not (Test-Path -LiteralPath (Join-Path $workDir '.git')))
 	{
-		New-Item -ItemType Directory -Force -Path (Split-Path $WorkDir) | Out-Null
-		Invoke-Native 'git' @('clone', "https://github.com/$Repo.git", $WorkDir) | Out-Null
+		New-Item -ItemType Directory -Force -Path (Split-Path $workDir) | Out-Null
+		Invoke-Native 'git' @('clone', "https://github.com/$repo.git", $workDir) | Out-Null
 	}
 
-	Invoke-Native 'git' @('-C', $WorkDir, 'fetch', 'origin', '--prune') | Out-Null
-	Invoke-Native 'git' @('-C', $WorkDir, 'checkout', '--force', '-B', 'main', 'origin/main') | Out-Null
-	Invoke-Native 'git' @('-C', $WorkDir, 'clean', '-fdx') | Out-Null
+	# A worker must never run in another repository's clone: one misdirected
+	# worker would push a branch and open a pull request against the wrong
+	# project. Verified every tick, not only when the clone is created.
+	$origin = ([string](Invoke-Native 'git' @('-C', $workDir, 'remote', 'get-url', 'origin') | Select-Object -First 1)).Trim()
+
+	if ($origin -notmatch "[:/]$([regex]::Escape($repo))(\.git)?/?$")
+	{
+		throw "Work clone '$workDir' has origin '$origin', which is not $repo. Refusing to start a $repo worker there."
+	}
+
+	Invoke-Native 'git' @('-C', $workDir, 'fetch', 'origin', '--prune') | Out-Null
+	Invoke-Native 'git' @('-C', $workDir, 'checkout', '--force', '-B', $branch, "origin/$branch") | Out-Null
+	Invoke-Native 'git' @('-C', $workDir, 'clean', '-fdx') | Out-Null
+	return $workDir
 }
 
 function Get-WorkerPrompt
 {
 	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $RepoConfig,
+
 		[Parameter(Mandatory = $true)]
 		[int] $Number,
 
@@ -380,31 +543,37 @@ function Get-WorkerPrompt
 		[string] $RunId
 	)
 
+	$repo = $RepoConfig['name']
+	$branch = $RepoConfig['defaultBranch']
+
 	return @"
-Do the next step on $Repo#$Number.
+Do the next step on $repo#$Number.
 
-You are Cousin Claude, started unattended by the MIKE dispatcher (run $RunId). Nobody is watching this session and nobody will answer a question here: all memory lives on the GitHub issue. Your working directory is a fresh clone of $Repo on main. Follow AGENTS.md and CODING_GUIDELINES.md.
+You are Cousin Claude, started unattended by the MIKE dispatcher (run $RunId). Nobody is watching this session and nobody will answer a question here: all memory lives on the GitHub issue. Your working directory is a fresh clone of $repo on $branch. Every command you run belongs to $repo; the dispatcher serves several repositories and this session is for that one alone. Follow its AGENTS.md and CODING_GUIDELINES.md.
 
-1. Read the issue body and every comment: gh issue view $Number -R $Repo --comments
-   The latest checkpoint comment, if any, says where the work stands. Check for earlier work: gh pr list -R $Repo --head cousin-claude/issue-$Number --state all
+Repository notes: $($RepoConfig['notes'])
+
+1. Read the issue body and every comment: gh issue view $Number -R $repo --comments
+   The latest checkpoint comment, if any, says where the work stands. Check for earlier work: gh pr list -R $repo --head cousin-claude/issue-$Number --state all
 2. Do the work on branch cousin-claude/issue-$Number (continue it if it exists). Change only what the issue asks. Run ``task verify`` before pushing if you changed anything it builds or tests.
-3. Push the branch and open (or update) a pull request against main whose body references #$Number. Never merge, publish, release, tag, deploy, or push to main. Do not change story schemas.
-4. Post exactly one checkpoint comment on the issue in this format:
+3. Push the branch and open (or update) a pull request against $branch whose body references #$Number. Never merge, publish, release, tag, deploy, or push to $branch or an integration branch.
+4. If AGENTS.md says an automated reviewer comments on pull requests, follow what it says about reading that review before calling the pull request ready. Ask whether it has reviewed at all before asking what it found, because an empty findings list reads the same whether the review was clean or has not arrived yet. Address each finding or say why not. If it has not posted yet, say exactly that in your checkpoint rather than implying the review was clean.
+5. Post exactly one checkpoint comment on the issue in this format:
 
 Status: done | blocked | needs-russell
 What I did:
-Evidence: PR, CI, or other links
+Evidence: PR, CI, review, or other links
 Next action:
 Next owner: needs-russell | owner:cousin-claude | (none: PR awaiting review)
 
 —Cousin Claude
 
-5. Hand off with labels, then stop:
-   - Done, PR open for review: gh issue edit $Number -R $Repo --remove-label $ReadyLabel --remove-label $OwnerLabel
-   - Needs a founder decision: put the question, your recommendation, and the consequence of each option in the checkpoint, then: gh issue edit $Number -R $Repo --remove-label $ReadyLabel --add-label $ParkLabel
+6. Hand off with labels, then stop:
+   - Done, PR open for review: gh issue edit $Number -R $repo --remove-label $ReadyLabel --remove-label $OwnerLabel
+   - Needs a founder decision: put the question, your recommendation, and the consequence of each option in the checkpoint, then: gh issue edit $Number -R $repo --remove-label $ReadyLabel --add-label $ParkLabel
    - Blocked by anything else: say exactly what in the checkpoint, then remove the $ReadyLabel label.
 
-Do not start any other issue; the dispatcher does that.
+Do not start any other issue, in this repository or any other; the dispatcher does that.
 "@
 }
 
@@ -427,7 +596,9 @@ function Get-WorkerSettings
 
 	foreach ($tool in @('Bash', 'PowerShell'))
 	{
-		foreach ($command in @('gh pr merge', 'gh release', 'gh api', 'gh repo', 'gh workflow', 'gh secret', 'git tag', 'git push origin main', 'git push origin HEAD:main', 'git push --force', 'git push -f', 'task release', 'task pack', 'task pack:local', 'task use:local', 'dotnet nuget'))
+		# The tag rules matter most in data, where CI publishes to nuget.org on a
+		# `v*` tag and a published version is permanent and immutable.
+		foreach ($command in @('gh pr merge', 'gh release', 'gh api', 'gh repo', 'gh workflow', 'gh secret', 'git tag', 'git push origin main', 'git push origin HEAD:main', 'git push origin integration', 'git push --tags', 'git push --follow-tags', 'git push origin --tags', 'git push origin refs/tags', 'git push --force', 'git push -f', 'task release', 'task pack', 'task pack:local', 'task use:local', 'dotnet nuget'))
 		{
 			$deny += "$tool($command *)"
 			$deny += "$tool($command)"
@@ -453,24 +624,29 @@ function Invoke-Worker
 		[hashtable] $Config,
 
 		[Parameter(Mandatory = $true)]
+		[hashtable] $RepoConfig,
+
+		[Parameter(Mandatory = $true)]
 		[int] $Number,
 
 		[Parameter(Mandatory = $true)]
 		[string] $RunId
 	)
 
+	$repo = $RepoConfig['name']
+	$workDir = Get-WorkDir $RepoConfig
 	$promptPath = Join-Path $LogDir "run-$RunId.prompt.md"
 	$settingsPath = Join-Path $LogDir "run-$RunId.settings.json"
 	$outPath = Join-Path $LogDir "run-$RunId.json"
 	$errPath = Join-Path $LogDir "run-$RunId.err.log"
 
-	Set-Content -LiteralPath $promptPath -Value (Get-WorkerPrompt $Number $RunId) -Encoding utf8
+	Set-Content -LiteralPath $promptPath -Value (Get-WorkerPrompt $RepoConfig $Number $RunId) -Encoding utf8
 	Get-WorkerSettings | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $settingsPath -Encoding utf8
 
 	# The prompt goes in on stdin, so no argument needs shell quoting.
 	$process = Start-Process -FilePath $Config['claudePath'] `
 		-ArgumentList @('-p', '--output-format', 'json', '--settings', $settingsPath, '--no-session-persistence') `
-		-WorkingDirectory $WorkDir `
+		-WorkingDirectory $workDir `
 		-RedirectStandardInput $promptPath `
 		-RedirectStandardOutput $outPath `
 		-RedirectStandardError $errPath `
@@ -482,11 +658,11 @@ function Invoke-Worker
 	$State['claim']['pidStartTicks'] = $process.StartTime.ToUniversalTime().Ticks
 	$State['claim']['status'] = 'running'
 	Save-State $State
-	Write-Log "issue #$Number run $RunId started claude pid $($process.Id)"
+	Write-Log "$repo#$Number run $RunId started claude pid $($process.Id) in $workDir"
 
 	if (-not $process.WaitForExit($SessionTimeoutMinutes * 60 * 1000))
 	{
-		Write-Log "issue #$Number run $RunId hit the $SessionTimeoutMinutes-minute timeout; killing pid $($process.Id)"
+		Write-Log "$repo#$Number run $RunId hit the $SessionTimeoutMinutes-minute timeout; killing pid $($process.Id)"
 		$process.Kill($true)
 		$process.WaitForExit(30000) | Out-Null
 		return @{ outcome = 'timeout'; exitCode = $null; result = $null }
@@ -534,6 +710,9 @@ function Complete-Run
 		[hashtable] $State,
 
 		[Parameter(Mandatory = $true)]
+		[string] $Repo,
+
+		[Parameter(Mandatory = $true)]
 		[int] $Number,
 
 		[Parameter(Mandatory = $true)]
@@ -551,7 +730,7 @@ function Complete-Run
 		[bool] $Recovered = $false
 	)
 
-	$labels = Get-IssueLabels $Number
+	$labels = Get-IssueLabels $Repo $Number
 	$outcome = $Run['outcome']
 
 	if ($labels -contains $ParkLabel)
@@ -571,6 +750,7 @@ function Complete-Run
 	$usage = if ($result) { $result['usage'] } else { $null }
 	$runRecord = [ordered]@{
 		runId = $RunId
+		repo = $Repo
 		issue = $Number
 		start = $Start
 		end = $End
@@ -588,8 +768,8 @@ function Complete-Run
 
 	if ($outcome -in @('handed-off', 'parked'))
 	{
-		(Get-IssueRecord $State $Number)['attempts'] = 0
-		Write-Log "issue #$Number run $RunId $outcome$(if ($Recovered) { ' (recovered)' })"
+		(Get-IssueRecord $State $Repo $Number)['attempts'] = 0
+		Write-Log "$Repo#$Number run $RunId $outcome$(if ($Recovered) { ' (recovered)' })"
 	}
 	else
 	{
@@ -600,11 +780,49 @@ function Complete-Run
 			'abandoned' { 'The dispatcher tick that started it stopped (crash, reboot, or scheduler timeout), and the worker stopped without finishing or handing the labels back.' }
 			default { "The session ended without handing the labels back (``$ReadyLabel`` is still set)." }
 		}
-		Register-FailedAttempt $State $Number $RunId $outcome $detail
+		Register-FailedAttempt $State $Repo $Number $RunId $outcome $detail
 	}
 
 	$State['claim'] = $null
 	Save-State $State
+}
+
+<#
+Find the one issue this tick should work on: the first eligible issue in the
+first repository that has one, searched round-robin. A repository that cannot be
+reached is logged and skipped rather than failing the tick, so a problem with
+one repository cannot stop another being served.
+#>
+function Select-NextIssue
+{
+	param(
+		[Parameter(Mandatory = $true)]
+		[hashtable] $State
+	)
+
+	$counts = @()
+
+	foreach ($repoConfig in (Get-RepoSearchOrder $State))
+	{
+		try
+		{
+			$eligible = Get-EligibleIssues $repoConfig
+		}
+		catch
+		{
+			Write-Log "$($repoConfig['name']): discovery failed, skipped this tick: $($_.Exception.Message -replace "`r?`n", ' | ')"
+			continue
+		}
+
+		$counts += "$($repoConfig['name'])=$($eligible.Count)"
+
+		if ($eligible.Count -gt 0)
+		{
+			return @{ repoConfig = $repoConfig; issue = $eligible[0]; counts = $counts }
+		}
+	}
+
+	return @{ repoConfig = $null; issue = $null; counts = $counts }
 }
 
 function Invoke-Tick
@@ -630,40 +848,42 @@ function Invoke-Tick
 			$env:GH_CONFIG_DIR = $config['ghConfigDir']
 		}
 
-		$state = Read-JsonFile $StatePath @{ claim = $null; issues = @{}; sessionsByDay = @{} }
+		$state = Read-JsonFile $StatePath @{ claim = $null; issues = @{}; sessionsByDay = @{}; lastRepo = $null }
+		Update-StateSchema $state
 
 		if (-not (Resolve-StaleClaim $state))
 		{
 			return
 		}
 
-		$eligible = Get-EligibleIssues
+		$selection = Select-NextIssue $state
 
-		if ($eligible.Count -eq 0)
+		if ($null -eq $selection['issue'])
 		{
-			Write-Log 'idle: no open issue labeled ready + owner:cousin-claude'
+			Write-Log "idle: no open issue labeled $ReadyLabel + $OwnerLabel ($($selection['counts'] -join ', '))"
 			return
 		}
 
-		$issue = $eligible[0]
-		$number = [int]$issue['number']
-		$record = Get-IssueRecord $state $number
+		$repoConfig = $selection['repoConfig']
+		$repo = $repoConfig['name']
+		$number = [int]$selection['issue']['number']
+		$record = Get-IssueRecord $state $repo $number
 		$today = Get-LocalDay
 		$sessionsToday = [int]($state['sessionsByDay'][$today] ?? 0)
 
 		if ($sessionsToday -ge $DailySessionCap)
 		{
-			Write-Log "capped: $sessionsToday sessions today (cap $DailySessionCap); #$number waits"
+			Write-Log "capped: $sessionsToday sessions today (cap $DailySessionCap); $repo#$number waits"
 			return
 		}
 
 		if (-not (Test-ClaudeLoggedIn $config['claudePath']))
 		{
-			Write-Log "blocked: #$number is ready but '$($config['claudePath']) auth status' reports not logged in"
+			Write-Log "blocked: $repo#$number is ready but '$($config['claudePath']) auth status' reports not logged in"
 
 			if (-not (@($record['notified']) -contains 'auth'))
 			{
-				Add-IssueComment $number @"
+				Add-IssueComment $repo $number @"
 MIKE dispatcher found this issue ready but cannot start Cousin Claude: ``claude auth status`` on MIKE reports **not logged in**, so a headless ``claude -p`` would fail. Nothing was claimed. The dispatcher keeps polling every $IntervalMinutes minutes and will start work on its own once the CLI is logged in; it will not post this again.
 
 —MIKE dispatcher
@@ -676,10 +896,11 @@ MIKE dispatcher found this issue ready but cannot start Cousin Claude: ``claude 
 		}
 
 		# Claim BEFORE any GitHub write or launch.
-		$runId = '{0:yyyyMMdd-HHmmss}-{1}' -f (Get-Date), $number
+		$runId = '{0:yyyyMMdd-HHmmss}-{1}-{2}' -f (Get-Date), $repoConfig['clone'], $number
 		$now = (Get-Date).ToUniversalTime()
 		$state['claim'] = @{
 			runId = $runId
+			repo = $repo
 			issue = $number
 			startedUtc = $now.ToString('o')
 			expiresUtc = $now.AddMinutes($ClaimTtlMinutes).ToString('o')
@@ -690,21 +911,24 @@ MIKE dispatcher found this issue ready but cannot start Cousin Claude: ``claude 
 			outcome = $null
 		}
 		$state['sessionsByDay'][$today] = $sessionsToday + 1
+		# Recorded at claim time, not at completion, so a run that crashes still
+		# rotates the round-robin instead of taking its repository's turn twice.
+		$state['lastRepo'] = $repo
 		Save-State $state
-		Write-Log "claimed #$number as run $runId ($($eligible.Count) eligible)"
+		Write-Log "claimed $repo#$number as run $runId (eligible: $($selection['counts'] -join ', '))"
 
-		Add-IssueComment $number @"
-Picked up by the MIKE dispatcher, run ``$runId``. Starting a fresh headless Cousin Claude session now (timeout $SessionTimeoutMinutes minutes). A checkpoint will follow on this issue.
+		Add-IssueComment $repo $number @"
+Picked up by the MIKE dispatcher, run ``$runId``. Starting a fresh headless Cousin Claude session now, in this repository's own worker clone (timeout $SessionTimeoutMinutes minutes). A checkpoint will follow on this issue.
 
 —MIKE dispatcher
 "@
 
-		Initialize-WorkClone
+		Initialize-WorkClone $repoConfig | Out-Null
 		$started = Get-Date
-		$run = Invoke-Worker $state $config $number $runId
+		$run = Invoke-Worker $state $config $repoConfig $number $runId
 		$ended = Get-Date
 
-		Complete-Run $state $number $runId $run $started.ToString('o') $ended.ToString('o')
+		Complete-Run $state $repo $number $runId $run $started.ToString('o') $ended.ToString('o')
 	}
 	catch
 	{
@@ -721,6 +945,37 @@ Picked up by the MIKE dispatcher, run ``$runId``. Starting a fresh headless Cous
 # Install / control
 # -----------------------------------------------------------------------------
 
+<#
+The dispatcher cannot see an issue in a repository that has no pilot labels, and
+a missing label is silent: `gh issue list --label ready` simply returns nothing.
+Creating them at install time is idempotent and keeps adding a repository down
+to a one-line change in $Repos.
+#>
+function Initialize-Labels
+{
+	$wanted = @(
+		@{ name = $ReadyLabel; color = '0e8a16'; description = 'Explicitly ready for a worker to start' }
+		@{ name = $OwnerLabel; color = '1d76db'; description = 'Assigned to Cousin Claude on MIKE' }
+		@{ name = $ParkLabel; color = 'b60205'; description = 'Parked for a founder decision; no worker will start' }
+	)
+
+	foreach ($repoConfig in $Repos)
+	{
+		$repo = $repoConfig['name']
+
+		foreach ($label in $wanted)
+		{
+			# --force updates an existing label instead of failing on it.
+			Invoke-Native 'gh' @(
+				'label', 'create', $label['name'], '-R', $repo,
+				'--color', $label['color'], '--description', $label['description'], '--force'
+			) | Out-Null
+		}
+
+		Write-Log "labels ready in $repo"
+	}
+}
+
 function Install-Dispatcher
 {
 	New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -733,12 +988,17 @@ function Install-Dispatcher
 		throw 'claude is not on PATH; install Claude Code first.'
 	}
 
+	$names = @($Repos | ForEach-Object { $_['name'] })
+
 	@{
 		claudePath = $claude.Source
 		ghConfigDir = $env:GH_CONFIG_DIR
 		installedFrom = $PSCommandPath
 		installedUtc = (Get-Date).ToUniversalTime().ToString('o')
+		repos = $names
 	} | ConvertTo-Json | Set-Content -LiteralPath $ConfigPath -Encoding utf8
+
+	Initialize-Labels
 
 	$pwsh = (Get-Command pwsh).Source
 	# -WindowStyle Hidden still lets a console flash briefly each tick. On MIKE,
@@ -755,7 +1015,7 @@ function Install-Dispatcher
 	Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $action -Trigger $trigger `
 		-Settings $settings -Principal $principal -Force | Out-Null
 
-	Write-Log "installed: task $TaskPath$TaskName every $IntervalMinutes min; claude=$($claude.Source)"
+	Write-Log "installed: task $TaskPath$TaskName every $IntervalMinutes min; claude=$($claude.Source); repos=$($names -join ', ')"
 }
 
 function Show-Status
@@ -774,7 +1034,16 @@ function Show-Status
 		Write-Host 'Task      : not installed'
 	}
 
-	$state = Read-JsonFile $StatePath @{ claim = $null }
+	$state = Read-JsonFile $StatePath @{ claim = $null; lastRepo = $null }
+
+	foreach ($repoConfig in $Repos)
+	{
+		$workDir = Get-WorkDir $repoConfig
+		$clone = if (Test-Path -LiteralPath (Join-Path $workDir '.git')) { $workDir } else { 'not cloned yet' }
+		Write-Host "Repository: $($repoConfig['name']) -> $clone"
+	}
+
+	Write-Host "Served last: $(if ($state['lastRepo']) { $state['lastRepo'] } else { 'none' })"
 	Write-Host "Claim     : $(if ($state['claim']) { $state['claim'] | ConvertTo-Json -Compress } else { 'none' })"
 
 	$log = Join-Path $LogDir 'dispatcher.log'

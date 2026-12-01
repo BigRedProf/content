@@ -108,15 +108,22 @@ tasks:
       - sh: '[ -n "{{.CLI_ARGS}}" ]'
         msg: 'A version is required. Usage: task release -- 0.1.0'
 
-  # Cousin Claude dispatcher pilot (issue #11). Install copies the script to
-  # %USERPROFILE%\.bigredprof\dispatcher and registers a 5-minute scheduled task
-  # on this machine; it runs from that copy, not from this checkout.
+  # Cousin Claude dispatcher pilot (issue #11, BigRedProf/data#94). Install
+  # copies the script to %USERPROFILE%\.bigredprof\dispatcher and registers a
+  # 5-minute scheduled task on this machine; it runs from that copy, not from
+  # this checkout.
+  #
+  # ONE worker serves SEVERAL repositories. The script's $Repos table is the
+  # list of them, and these verbs control the whole scheduler rather than just
+  # this repository's share of it: `task dispatch:disable` stops new work in
+  # data too. That is the point -- one task, one lock, one claim, so no two
+  # MIKE workers can race.
   dispatch:install:
-    desc: 'Install and enable the Cousin Claude dispatcher scheduled task on this machine'
+    desc: 'Install and enable the Cousin Claude dispatcher on this machine, for every repository it enables'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Install']
 
   dispatch:disable:
-    desc: 'Stop the Cousin Claude dispatcher from starting new work (a running worker finishes)'
+    desc: 'Stop the Cousin Claude dispatcher starting new work in ANY enabled repository (a running worker finishes)'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Disable']
 
   dispatch:enable:
@@ -124,7 +131,7 @@ tasks:
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Enable']
 
   dispatch:status:
-    desc: 'Show the dispatcher task, current claim and recent log lines'
+    desc: 'Show the dispatcher task, enabled repositories, current claim and recent log lines'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Status']
 
   dispatch:uninstall:
