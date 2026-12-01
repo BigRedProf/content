@@ -71,6 +71,11 @@ second installation: there is still one scheduled task, one lock and one claim.
 	defaultBranch  branch a worker starts from and opens pull requests against
 	notes          repository-specific cautions handed to the worker, on top of
 	               that repository's own AGENTS.md
+	cjHandoff      $true if a completed worker must also hand its pull request
+	               to CJ with a PR comment (BigRedProf/content#22). CJ's
+	               receiver is proven only for Data (BigRedProf/data#98/#99);
+	               omit this key, do not set it $true, elsewhere until that is
+	               proven separately.
 #>
 $Repos = @(
 	@{
@@ -84,6 +89,7 @@ $Repos = @(
 		clone = 'data'
 		defaultBranch = 'main'
 		notes = 'This repository is the base of the BigRedProf stack: content, stories and digihouse all consume its published packages, so a change to a public contract ripples outward. Do not change a published wire format, a serialized representation, or a public signature unless the issue explicitly asks for it. The build target is src/Data.sln, not the repository root.'
+		cjHandoff = $true
 	}
 )
 
@@ -545,6 +551,31 @@ function Get-WorkerPrompt
 
 	$repo = $RepoConfig['name']
 	$branch = $RepoConfig['defaultBranch']
+	$cjHandoffStep = ''
+
+	if ($RepoConfig['cjHandoff'])
+	{
+		$cjHandoffStep = @"
+
+3a. This repository's CJ receiver wakes on a pull request comment, not an issue comment or a label, and nobody is going to forward this PR for you. Once the branch is pushed and the pull request from step 3 is open at its current head commit:
+    - Check the PR's existing comments first. If one already contains ``Next owner: owner:cj`` for this exact head SHA, a handoff already happened for this commit; do not post a second one. This matters most on a replayed or recovered run.
+    - Otherwise post exactly one new comment on the pull request itself (``gh pr comment``, not ``gh issue comment``) in this format:
+
+      Handoff to CJ: <one-line summary>
+      Source issue: #$Number
+      Head: <full commit SHA of this push>
+      What I did: <summary>
+      Test evidence: <task verify result, or why it was not run>
+      Outstanding: CI <pending/status>; Codex review <pending/status>; QA <pending/status>
+      Next owner: owner:cj
+
+      —Cousin Claude
+
+      Report CI, Codex review, and QA as pending or not yet reported unless you have direct evidence one of them already finished; CJ, not you, decides whether to wait, acknowledge, request developer fixes, or route for founder review. You may also add the existing ``owner:cj`` label to the pull request, but the comment above, not the label, is the signal CJ's receiver actually watches.
+    - If ``gh pr comment`` fails, do not report ``Status: done`` in step 5. Keep ``$ReadyLabel`` and ``$OwnerLabel`` on the issue, say exactly what failed, and let the next tick retry the PR comment; ownership must not silently drop.
+    - If you are back on this issue because CJ or a reviewer left a request for developer corrections on the pull request, make the fix and push it (which moves the head SHA), then post a fresh handoff comment for the new head using the same check above.
+"@
+	}
 
 	return @"
 Do the next step on $repo#$Number.
@@ -557,6 +588,7 @@ Repository notes: $($RepoConfig['notes'])
    The latest checkpoint comment, if any, says where the work stands. Check for earlier work: gh pr list -R $repo --head cousin-claude/issue-$Number --state all
 2. Do the work on branch cousin-claude/issue-$Number (continue it if it exists). Change only what the issue asks. Run ``task verify`` before pushing if you changed anything it builds or tests.
 3. Push the branch and open (or update) a pull request against $branch whose body references #$Number. Never merge, publish, release, tag, deploy, or push to $branch or an integration branch.
+$cjHandoffStep
 4. If AGENTS.md says an automated reviewer comments on pull requests, follow what it says about reading that review before calling the pull request ready. Ask whether it has reviewed at all before asking what it found, because an empty findings list reads the same whether the review was clean or has not arrived yet. Address each finding or say why not. If it has not posted yet, say exactly that in your checkpoint rather than implying the review was clean.
 5. Post exactly one checkpoint comment on the issue in this format:
 
