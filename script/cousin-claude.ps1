@@ -1,34 +1,42 @@
 <#
 ===============================================================================
-COUSIN CLAUDE DISPATCHER (pilot, BigRedProf/content#11, BigRedProf/data#94)
+COUSIN CLAUDE DISPATCHER (pilot, BigRedProf/content#11, BigRedProf/data#94,
+BigRedProf/plai#16/#24)
 ===============================================================================
 
 A deliberately dumb scheduled poller. Every tick it asks GitHub for open issues
 labeled BOTH `ready` and `owner:cousin-claude` (and not `needs-russell`) in each
-ENABLED REPOSITORY (see $Repos below). Nothing matches anywhere -> it logs
-"idle" and exits: no model starts, so an idle tick spends zero Claude tokens.
-Something matches -> it claims ONE issue in ONE repository, posts an
-acknowledgement, and starts one fresh, bounded, headless `claude -p` session in
-that repository's own dedicated clone. The worker does the work, opens a PR,
-posts a checkpoint and hands the labels back. The next ready issue is picked up
-by the next tick.
+repository configured with `enabled = $true` in $Repos below. A repository can
+stay listed with `enabled = $false`: its clone, state and logs keep working (an
+in-flight claim still recovers, a parked issue still shows in Status) but no
+NEW issue in it is claimed, so pausing one repository is a one-line config
+change here, not a second installation or a loss of history. Nothing eligible
+anywhere -> it logs "idle" and exits: no model starts, so an idle tick spends
+zero Claude tokens. Something matches -> it claims ONE issue in ONE repository,
+posts an acknowledgement, and starts one fresh, bounded, headless `claude -p`
+session in that repository's own dedicated clone. The worker does the work,
+opens a PR, posts a checkpoint and hands the labels back. The next ready issue
+is picked up by the next tick.
 
 ONE WORKER, SEVERAL REPOSITORIES. There is a single scheduled task, a single
 lock and a single claim on this machine, so adding a repository cannot produce
-two racing MIKE workers. Repositories are polled round-robin: a tick starts
-looking at the repository AFTER the one served last, so a steady queue in one
-repository cannot starve another. Each repository gets its own clone under
-work\, and a worker is refused if its clone's `origin` is not that repository.
+two racing MIKE workers. Enabled repositories are polled round-robin: a tick
+starts looking at the enabled repository AFTER the one served last, so a
+steady queue in one repository cannot starve another. Each repository gets its
+own clone under work\, and a worker is refused if its clone's `origin` is not
+that repository.
 
 Actions:
 
 	Tick       one poll (what Task Scheduler runs every 5 minutes)
 	Install    copy this script out of the repository, ensure the pilot labels
-	           exist in every enabled repository, and register the task
+	           exist in every repository in $Repos (enabled or not), and
+	           register the task
 	Enable     resume polling
 	Disable    stop polling (the stop command; a running worker finishes)
 	Uninstall  remove the scheduled task (state and logs are kept)
-	Status     scheduled task, enabled repositories, current claim, recent log
+	Status     scheduled task, every known repository with its enabled state,
+	           current claim, recent log
 
 Everything lives under %USERPROFILE%\.bigredprof\dispatcher (not AppData; see
 $DispatcherRoot below):
@@ -63,19 +71,34 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 <#
-The enabled repositories. Adding one is a configuration change here, not a
-second installation: there is still one scheduled task, one lock and one claim.
+The repositories this dispatcher knows about. Adding or pausing one is a
+configuration change here, not a second installation: there is still one
+scheduled task, one lock and one claim.
 
 	name           owner/repo on GitHub
 	clone          leaf directory under work\ for this repository's clone
 	defaultBranch  branch a worker starts from and opens pull requests against
 	notes          repository-specific cautions handed to the worker, on top of
 	               that repository's own AGENTS.md
+	enabled        $false pauses NEW claims in this repository only: its entry,
+	               clone, state and logs are untouched, so re-enabling it later
+	               is flipping this one value back, not reinstalling. A claim
+	               already open when this flips keeps recovering either way,
+	               because recovery (Resolve-StaleClaim/Complete-Run) is keyed
+	               by the claim's own recorded repo, not by $Repos.
 	cjHandoff      $true if a completed worker must also hand its pull request
 	               to CJ with a PR comment (BigRedProf/content#22). CJ's
 	               receiver is proven only for Data (BigRedProf/data#98/#99);
 	               omit this key, do not set it $true, elsewhere until that is
 	               proven separately.
+
+Plai pilot (BigRedProf/plai#16, BigRedProf/content#24): content and data are
+disabled for new claims so the isolated Plai operating-loop pilot is the only
+source of new work while it is being proven. This does not touch their clones,
+state.json history or logs, and a worker already running in either when this
+version installs is left to finish. Roll back by setting content/data back to
+`enabled = $true` and plai back to `enabled = $false`, then re-run
+`task dispatch:install` on MIKE.
 #>
 $Repos = @(
 	@{
@@ -83,6 +106,7 @@ $Repos = @(
 		clone = 'content'
 		defaultBranch = 'main'
 		notes = 'Do not change story schemas.'
+		enabled = $false
 	}
 	@{
 		name = 'BigRedProf/data'
@@ -90,6 +114,14 @@ $Repos = @(
 		defaultBranch = 'main'
 		notes = 'This repository is the base of the BigRedProf stack: content, stories and digihouse all consume its published packages, so a change to a public contract ripples outward. Do not change a published wire format, a serialized representation, or a public signature unless the issue explicitly asks for it. The build target is src/Data.sln, not the repository root.'
 		cjHandoff = $true
+		enabled = $false
+	}
+	@{
+		name = 'BigRedProf/plai'
+		clone = 'plai'
+		defaultBranch = 'main'
+		notes = 'This is the isolated operating-loop pilot (BigRedProf/plai#16): a Grok Bots/CJ handoff receiver is not yet proven here, so do not assume a PR comment here wakes anyone. Avoid Tape-specific tasks as test fodder while the Libraries backup direction is unsettled.'
+		enabled = $true
 	}
 )
 
@@ -198,10 +230,18 @@ function Get-WorkDir
 	return Join-Path $WorkRoot $RepoConfig['clone']
 }
 
+# The repositories eligible for a NEW claim. Recovery of a claim already open
+# in a disabled repository does not go through this: it is keyed by the
+# claim's own recorded repo, not by this list.
+function Get-EnabledRepos
+{
+	return , @($Repos | Where-Object { $_['enabled'] })
+}
+
 <#
-The order this tick looks at repositories: the one AFTER whichever was served
-last comes first. Without this, walking the list in a fixed order would let a
-steady queue in the first repository starve every other one.
+The order this tick looks at enabled repositories: the one AFTER whichever was
+served last comes first. Without this, walking the list in a fixed order would
+let a steady queue in the first repository starve every other one.
 #>
 function Get-RepoSearchOrder
 {
@@ -210,15 +250,28 @@ function Get-RepoSearchOrder
 		[hashtable] $State
 	)
 
-	$names = @($Repos | ForEach-Object { $_['name'] })
+	# Not @(Get-EnabledRepos): that function already returns its array via the
+	# unary-comma idiom (`return , @(...)`) so the pipeline emits it as a single
+	# object. Wrapping that single object in another @() nests it one level
+	# deeper, leaving $repos a 1-element array whose only element is the real
+	# list, so $repos[0]['name'] works but $repos | ForEach-Object { $_['name'] }
+	# does not.
+	$repos = Get-EnabledRepos
+
+	if ($repos.Count -eq 0)
+	{
+		return , @()
+	}
+
+	$names = @($repos | ForEach-Object { $_['name'] })
 	$index = $names.IndexOf([string]$State['lastRepo'])
 
 	if ($index -lt 0)
 	{
-		return , @($Repos)
+		return , @($repos)
 	}
 
-	return , @(0 .. ($Repos.Count - 1) | ForEach-Object { $Repos[($index + 1 + $_) % $Repos.Count] })
+	return , @(0 .. ($repos.Count - 1) | ForEach-Object { $repos[($index + 1 + $_) % $repos.Count] })
 }
 
 function Add-IssueComment
@@ -1072,7 +1125,8 @@ function Show-Status
 	{
 		$workDir = Get-WorkDir $repoConfig
 		$clone = if (Test-Path -LiteralPath (Join-Path $workDir '.git')) { $workDir } else { 'not cloned yet' }
-		Write-Host "Repository: $($repoConfig['name']) -> $clone"
+		$enabledState = if ($repoConfig['enabled']) { 'enabled' } else { 'disabled, no new claims' }
+		Write-Host "Repository: $($repoConfig['name']) -> $clone ($enabledState)"
 	}
 
 	Write-Host "Served last: $(if ($state['lastRepo']) { $state['lastRepo'] } else { 'none' })"
@@ -1085,6 +1139,13 @@ function Show-Status
 		Write-Host ''
 		Get-Content -LiteralPath $log -Tail 15
 	}
+}
+
+# Dot-sourced (e.g. by script/test-cousin-claude.ps1) to reach the functions
+# above without running a real action against GitHub or the scheduled task.
+if ($MyInvocation.InvocationName -eq '.')
+{
+	return
 }
 
 switch ($Action)

@@ -119,11 +119,11 @@ tasks:
   # data too. That is the point -- one task, one lock, one claim, so no two
   # MIKE workers can race.
   dispatch:install:
-    desc: 'Install and enable the Cousin Claude dispatcher on this machine, for every repository it enables'
+    desc: 'Install and enable the Cousin Claude dispatcher on this machine, for every repository configured in $Repos'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Install']
 
   dispatch:disable:
-    desc: 'Stop the Cousin Claude dispatcher starting new work in ANY enabled repository (a running worker finishes)'
+    desc: 'Stop the Cousin Claude dispatcher starting new work in ANY repository (a running worker finishes)'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Disable']
 
   dispatch:enable:
@@ -131,12 +131,16 @@ tasks:
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Enable']
 
   dispatch:status:
-    desc: 'Show the dispatcher task, enabled repositories, current claim and recent log lines'
+    desc: 'Show the dispatcher task, every known repository with its enabled state, current claim and recent log lines'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Status']
 
   dispatch:uninstall:
     desc: 'Remove the dispatcher scheduled task (state and logs are kept)'
     cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Uninstall']
+
+  dispatch:test:
+    desc: 'Pure-function regression check for the dispatcher repository selection (zero/one/multiple enabled repos); no GitHub or scheduled-task access'
+    cmds: ['{{.PWSH}} script/test-cousin-claude.ps1']
 
   pack:
     desc: Build the BigRedProf.Content.Core NuGet package locally (into artifacts/packages)
