@@ -12,6 +12,9 @@ framework.
 | ------------ | ------------- | -------------------------------------------------------------------------- |
 | `common.ps1` | (dot-sourced) | Shared helpers: `Write-Step`, `Invoke-Checked`, `Test-CommandExists`, `Get-RepoRoot`, `Test-DotEnvEncoding` |
 | `doctor.ps1` | `task doctor` | Toolchain diagnostics; checks Task, .NET, `.env` encoding                   |
+| `pack-local.ps1` | `task pack:local` | Packs the real NuGet packages into a shared local feed, so sibling repositories can restore a change without publishing a prerelease |
+| `use-packages.ps1` | `task use:local` | Points this repository's BigRedProf.* references at a version in the local feed, or `released` to restore them |
+| `release.ps1` | `task release` | Tags (and pushes the tag for) a version, which is the step that triggers CI to publish to nuget.org |
 
 That is the whole list, and deliberately so. This repository ships a **library**,
 not a service: there is no Dockerfile, no container image, and therefore no
