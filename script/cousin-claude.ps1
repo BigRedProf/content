@@ -21,7 +21,8 @@ Actions:
 	Uninstall  remove the scheduled task (state and logs are kept)
 	Status     scheduled task, current claim, recent log lines
 
-Everything lives under %LOCALAPPDATA%\BigRedProf\dispatcher:
+Everything lives under %USERPROFILE%\.bigredprof\dispatcher (not AppData; see
+$DispatcherRoot below):
 
 	cousin-claude.ps1   installed copy the scheduled task runs
 	config.json         machine paths captured at install time
@@ -63,7 +64,10 @@ $ClaimTtlMinutes = 50
 $DailySessionCap = 8
 $MaxAttempts = 2
 
-$DispatcherRoot = Join-Path $env:LOCALAPPDATA 'BigRedProf\dispatcher'
+# Not under AppData: processes started from the MSIX-packaged Claude desktop
+# app have AppData writes redirected into the package's private storage, so an
+# install run from there was invisible to Task Scheduler.
+$DispatcherRoot = Join-Path $env:USERPROFILE '.bigredprof\dispatcher'
 $LogDir = Join-Path $DispatcherRoot 'logs'
 $StatePath = Join-Path $DispatcherRoot 'state.json'
 $ConfigPath = Join-Path $DispatcherRoot 'config.json'
@@ -279,7 +283,7 @@ function Register-FailedAttempt
 	$body = @"
 Status: $(if ($parked) { 'needs-russell' } else { 'blocked' })
 What I did: Dispatcher run ``$RunId`` ended as **$Outcome** (attempt $($record['attempts']) of $MaxAttempts). $Detail
-Evidence: MIKE log ``%LOCALAPPDATA%\BigRedProf\dispatcher\logs\run-$RunId.json``
+Evidence: MIKE log ``%USERPROFILE%\.bigredprof\dispatcher\logs\run-$RunId.json``
 Next action: $nextAction
 Next owner: $nextOwner
 
@@ -686,9 +690,10 @@ function Install-Dispatcher
 	} | ConvertTo-Json | Set-Content -LiteralPath $ConfigPath -Encoding utf8
 
 	$pwsh = (Get-Command pwsh).Source
-	# conhost --headless keeps a console window from flashing up every 5 minutes.
-	$action = New-ScheduledTaskAction -Execute 'conhost.exe' `
-		-Argument "--headless `"$pwsh`" -NoProfile -ExecutionPolicy Bypass -File `"$InstalledScript`" -Action Tick"
+	# -WindowStyle Hidden still lets a console flash briefly each tick. On MIKE,
+	# `conhost --headless` (which would avoid that) exited without starting pwsh.
+	$action = New-ScheduledTaskAction -Execute $pwsh `
+		-Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstalledScript`" -Action Tick"
 	$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
 	$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 1) `
 		-StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

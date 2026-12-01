@@ -109,7 +109,7 @@ tasks:
         msg: 'A version is required. Usage: task release -- 0.1.0'
 
   # Cousin Claude dispatcher pilot (issue #11). Install copies the script to
-  # %LOCALAPPDATA%\BigRedProf\dispatcher and registers a 5-minute scheduled task
+  # %USERPROFILE%\.bigredprof\dispatcher and registers a 5-minute scheduled task
   # on this machine; it runs from that copy, not from this checkout.
   dispatch:install:
     desc: 'Install and enable the Cousin Claude dispatcher scheduled task on this machine'
