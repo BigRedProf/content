@@ -108,6 +108,29 @@ tasks:
       - sh: '[ -n "{{.CLI_ARGS}}" ]'
         msg: 'A version is required. Usage: task release -- 0.1.0'
 
+  # Cousin Claude dispatcher pilot (issue #11). Install copies the script to
+  # %USERPROFILE%\.bigredprof\dispatcher and registers a 5-minute scheduled task
+  # on this machine; it runs from that copy, not from this checkout.
+  dispatch:install:
+    desc: 'Install and enable the Cousin Claude dispatcher scheduled task on this machine'
+    cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Install']
+
+  dispatch:disable:
+    desc: 'Stop the Cousin Claude dispatcher from starting new work (a running worker finishes)'
+    cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Disable']
+
+  dispatch:enable:
+    desc: 'Resume the Cousin Claude dispatcher'
+    cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Enable']
+
+  dispatch:status:
+    desc: 'Show the dispatcher task, current claim and recent log lines'
+    cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Status']
+
+  dispatch:uninstall:
+    desc: 'Remove the dispatcher scheduled task (state and logs are kept)'
+    cmds: ['{{.PWSH}} script/cousin-claude.ps1 -Action Uninstall']
+
   pack:
     desc: Build the BigRedProf.Content.Core NuGet package locally (into artifacts/packages)
     # Depends on restore, NOT build. The package is always Release, so depending
