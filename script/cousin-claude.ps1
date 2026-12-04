@@ -120,7 +120,7 @@ $Repos = @(
 		name = 'BigRedProf/plai'
 		clone = 'plai'
 		defaultBranch = 'main'
-		notes = 'This is the isolated operating-loop pilot (BigRedProf/plai#16): a Grok Bots/CJ handoff receiver is not yet proven here, so do not assume a PR comment here wakes anyone. Avoid Tape-specific tasks as test fodder while the Libraries backup direction is unsettled.'
+		notes = 'This is the isolated operating-loop pilot (BigRedProf/plai#16). Read WORKFLOW.md: the issue owns the handoff, CJ wakes on owner:cj labels and issue comments, and Russell alone merges. Avoid Tape-specific tasks while the Libraries backup direction is unsettled.'
 		enabled = $true
 	}
 )
@@ -128,6 +128,12 @@ $Repos = @(
 $ReadyLabel = 'ready'
 $OwnerLabel = 'owner:cousin-claude'
 $ParkLabel = 'needs-russell'
+# Plai's issue workflow uses a different founder label; content/data retain theirs.
+function Get-ParkLabel([string] $Repo)
+{
+	if ($Repo -eq 'BigRedProf/plai') { return 'owner:russell' }
+	return $ParkLabel
+}
 $TaskPath = '\BigRedProf\'
 $TaskName = 'Cousin Claude dispatcher'
 $IntervalMinutes = 5
@@ -326,6 +332,7 @@ function Get-EligibleIssues
 	)
 
 	$repo = $RepoConfig['name']
+	$parkLabelForRepo = Get-ParkLabel $repo
 
 	# No "updated since" filter: an eligible issue stays discoverable until a
 	# worker hands its labels back or it is parked.
@@ -339,7 +346,7 @@ function Get-EligibleIssues
 	$eligible = @(
 		$issues | Where-Object {
 			$names = @($_['labels'] | ForEach-Object { $_['name'] })
-			-not ($names -contains $ParkLabel)
+			-not ($names -contains $parkLabelForRepo)
 		} | Sort-Object { $_['number'] }
 	)
 
@@ -465,11 +472,12 @@ function Register-FailedAttempt
 	$record = Get-IssueRecord $State $Repo $Number
 	$record['attempts'] = [int]$record['attempts'] + 1
 	$parked = $record['attempts'] -ge $MaxAttempts
+	$parkLabelForRepo = Get-ParkLabel $Repo
 
 	if ($parked)
 	{
-		$nextAction = "Stopped after $($record['attempts']) failed attempts. Read the run log on MIKE, fix the cause, then remove ``$ParkLabel`` to retry."
-		$nextOwner = $ParkLabel
+		$nextAction = "Stopped after $($record['attempts']) failed attempts. Read the run log on MIKE, fix the cause, then remove ``$parkLabelForRepo`` to retry."
+		$nextOwner = $parkLabelForRepo
 	}
 	else
 	{
@@ -477,21 +485,21 @@ function Register-FailedAttempt
 		$nextOwner = $OwnerLabel
 	}
 
+	$signatureAndOwner = if ($Repo -eq 'BigRedProf/plai') { "—MIKE dispatcher`nNext owner: $nextOwner" } else { "Next owner: $nextOwner`n`n—MIKE dispatcher" }
 	$body = @"
 Status: $(if ($parked) { 'needs-russell' } else { 'blocked' })
 What I did: Dispatcher run ``$RunId`` ended as **$Outcome** (attempt $($record['attempts']) of $MaxAttempts). $Detail
 Evidence: MIKE log ``%USERPROFILE%\.bigredprof\dispatcher\logs\run-$RunId.json``
 Next action: $nextAction
-Next owner: $nextOwner
-
-—MIKE dispatcher
+$signatureAndOwner
 "@
-	Add-IssueComment $Repo $Number $body
-
 	if ($parked)
 	{
-		Invoke-Native 'gh' @('issue', 'edit', "$Number", '-R', $Repo, '--add-label', $ParkLabel) | Out-Null
+		$editArgs = @('issue', 'edit', "$Number", '-R', $Repo, '--add-label', $parkLabelForRepo)
+		if ($Repo -eq 'BigRedProf/plai') { $editArgs += @('--remove-label', $OwnerLabel, '--remove-label', $ReadyLabel, '--add-assignee', 'BigRedProf') }
+		Invoke-Native 'gh' $editArgs | Out-Null
 	}
+	Add-IssueComment $Repo $Number $body
 
 	Write-Log "$Repo#$Number run $RunId $Outcome; attempts=$($record['attempts']) parked=$parked"
 }
@@ -630,6 +638,21 @@ function Get-WorkerPrompt
 "@
 	}
 
+	if ($repo -eq 'BigRedProf/plai')
+	{
+		return @"
+Do the next step on $repo#$Number. You are Cousin Claude, started unattended by the MIKE dispatcher (run $RunId). Follow AGENTS.md and WORKFLOW.md in this fresh clone. The GitHub ISSUE holds ownership and durable state; the PR holds code and line comments. Work only on this issue and never merge, approve, publish, release, tag, deploy, or change market-lab/.
+
+1. Read the complete issue and comments with gh issue view $Number -R $repo --comments. Check its current owner label and existing PR/branch. If this is a correction return, read CJ's latest issue comment and each linked PR review thread before changing code.
+2. Work on cousin-claude/issue-$Number, continuing an existing branch if present. Change only what the issue asks; run relevant verification and record actual results. If automated review or CI is pending, record it as pending, not clean.
+3. Push and open or update one PR to $branch. Its body MUST include Closes #$Number. Never merge it. If a PR for this issue already exists, reuse it; capture its current full head SHA.
+4. For a completed PR, first inspect the issue's signed handoff comments for this PR and exact head SHA. If an identical CJ handoff is already present, do not repeat it. Otherwise, remove $ReadyLabel and $OwnerLabel and add owner:cj on the ISSUE in one gh issue edit, then post exactly one signed ISSUE comment (not a PR comment) linking the PR and full head SHA, with what changed, actual test/CI/review status, specific next action, and a final line Next owner: owner:cj. Put —Cousin Claude immediately before that final line. The label and comment can each wake CJ; she deduplicates against issue state. If the comment fails, leave owner:cj on the issue and retry only the missing comment; never report a successful handoff without it.
+5. If a founder decision is required instead, remove $ReadyLabel and $OwnerLabel, add owner:russell, assign BigRedProf on the issue, and comment with the question, recommendation, consequences, and final line Next owner: owner:russell. If work is blocked for another reason, remove $ReadyLabel but keep $OwnerLabel, and comment with the exact blocker and Next owner: owner:cousin-claude. Sign each comment.
+6. Read back final issue labels and comment. There must be exactly one owner label. Stop after this one issue.
+
+Repository notes: $($RepoConfig['notes'])
+"@
+	}
 	return @"
 Do the next step on $repo#$Number.
 
@@ -818,7 +841,7 @@ function Complete-Run
 	$labels = Get-IssueLabels $Repo $Number
 	$outcome = $Run['outcome']
 
-	if ($labels -contains $ParkLabel)
+	if ($labels -contains (Get-ParkLabel $Repo))
 	{
 		$outcome = 'parked'
 	}
@@ -1048,7 +1071,10 @@ function Initialize-Labels
 	{
 		$repo = $repoConfig['name']
 
-		foreach ($label in $wanted)
+		$repoWanted = if ($repo -eq 'BigRedProf/plai') {
+			@($wanted[0], $wanted[1], @{ name = 'owner:russell'; color = 'b60205'; description = 'Russell merge or critical decision' })
+		} else { $wanted }
+		foreach ($label in $repoWanted)
 		{
 			# --force updates an existing label instead of failing on it.
 			Invoke-Native 'gh' @(
