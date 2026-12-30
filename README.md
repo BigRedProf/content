@@ -1,3 +1,5 @@
+> **OBSOLETE (Dec 29, 2026).** BigRedProf.Content is superseded by the Storage library in [BigRedProf/data](https://github.com/BigRedProf/data) (Vault and Chronicle, Expedition). No new work happens here; existing users (BigRedProf/brain) are migrating. Don't add new dependencies on this package.
+
 # BigRedProf.Content
 
 The **BigRedProf.Content** library is a content-addressable data store. Content stores store
